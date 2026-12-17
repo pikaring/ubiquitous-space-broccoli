@@ -18,9 +18,9 @@
 //
 // Round displays (Pebble Round 2 = gabbro, 260x260) get a cyberpunk layout in which
 // the heart rate IS the circumference:
-//   outer ring  : current HR as a 270-degree gauge, split into the five zones
-//   middle ring : the last 60 minutes of HR as 60 radial bars, one per minute,
-//                 placed at the matching minute of the clock face
+//   outer ring  : the last 60 minutes of HR as 60 radial bars, one per minute, placed at
+//                 the matching minute of the clock face. They start at the outer edge and
+//                 grow inwards; the colour is the HR zone
 //   inside      : weather, clock (with a magenta "glitch" shadow), date, HR number
 // ---------------------------------------------------------------------------
 
@@ -156,16 +156,6 @@ static GColor prv_neon(int zone) {
     default: return GColorFashionMagenta;
   }
 }
-
-static GColor prv_dim(int zone) {
-  switch (zone) {
-    case 0:  return GColorImperialPurple;
-    case 1:  return GColorCobaltBlue;
-    case 2:  return GColorDarkGreen;
-    case 3:  return GColorArmyGreen;
-    default: return GColorBulgarianRose;
-  }
-}
 #endif
 
 // Redraw what shows the HR history and zones: the chart and legend on rectangular
@@ -188,17 +178,12 @@ static void prv_round_update_hr_widgets(void) {
     text_layer_set_text_color(s_hr_value_layer, prv_neon(z));
     text_layer_set_text_color(s_zones_label_layer, prv_neon(z));
   } else {
-    snprintf(zone_buf, sizeof(zone_buf), "ZONE --");
+    snprintf(zone_buf, sizeof(zone_buf), "NO SIGNAL");
     text_layer_set_text_color(s_hr_value_layer, GColorFashionMagenta);
     text_layer_set_text_color(s_zones_label_layer, GColorFashionMagenta);
   }
   text_layer_set_text(s_zones_label_layer, zone_buf);
-
-  // status line in the gap at the bottom of the gauge
-  layer_set_hidden(text_layer_get_layer(s_hr_label_layer), false);
-  text_layer_set_text_color(s_hr_label_layer,
-                            s_current_hr > 0 ? GColorBrightGreen : GColorFashionMagenta);
-  text_layer_set_text(s_hr_label_layer, s_current_hr > 0 ? "BIO-LINK OK" : "NO SIGNAL");
+  layer_set_hidden(text_layer_get_layer(s_zones_label_layer), false);
 }
 #endif
 
@@ -503,32 +488,7 @@ static GPoint prv_polar(GPoint c, int32_t angle, int r) {
                 c.y - cos_lookup(angle) * r / TRIG_MAX_RATIO);
 }
 
-// Fill an arc of a ring. Degrees run clockwise from 12 o'clock and may go past 360:
-// the gauge starts at 225 (lower left) and ends at 495, which is 135 (lower right).
-static void prv_fill_ring(GContext *ctx, GRect rect, int thickness, int a0, int a1) {
-  if (a1 <= a0) return;
-  if (a1 > 360) {
-    if (a0 < 360) {
-      graphics_fill_radial(ctx, rect, GOvalScaleModeFitCircle, thickness,
-                           DEG_TO_TRIGANGLE(a0), DEG_TO_TRIGANGLE(360));
-    }
-    graphics_fill_radial(ctx, rect, GOvalScaleModeFitCircle, thickness,
-                         DEG_TO_TRIGANGLE(a0 > 360 ? a0 - 360 : 0), DEG_TO_TRIGANGLE(a1 - 360));
-  } else {
-    graphics_fill_radial(ctx, rect, GOvalScaleModeFitCircle, thickness,
-                         DEG_TO_TRIGANGLE(a0), DEG_TO_TRIGANGLE(a1));
-  }
-}
-
-// HR -> position on the gauge (225..495 degrees)
-static int prv_hr_deg(int hr) {
-  const int lo = CHART_HR_MIN, hi = CHART_HR_MAX;
-  if (hr < lo) hr = lo;
-  if (hr > hi) hr = hi;
-  return 225 + 270 * (hr - lo) / (hi - lo);
-}
-
-// The whole ring face: scan lines, HUD frame, 60-minute bars, HR gauge, tags
+// The whole ring face: scan lines, HUD frame, 60-minute bars, tags
 static void prv_ring_update_proc(Layer *layer, GContext *ctx) {
   GRect b = layer_get_bounds(layer);
   const GPoint c = GPoint(b.size.w / 2, b.size.h / 2);
@@ -556,50 +516,28 @@ static void prv_ring_update_proc(Layer *layer, GContext *ctx) {
   }
 
   // 3) the last 60 minutes: one radial bar per minute, at that minute of the clock face.
-  //    The newest bar (age 0) is the current minute, drawn in white.
+  //    The bars start at the outer edge and grow inwards; the taller the bar, the higher
+  //    the HR. The newest bar (age 0) is the current minute, drawn in white.
   const int lo = CHART_HR_MIN, hi = CHART_HR_MAX;
-  graphics_context_set_stroke_width(ctx, 2);
+  const int r_edge = radius - 3;       // where every bar starts
+  const int max_len = 30;              // a bar at max HR reaches radius r_edge - 30 = 97
+  graphics_context_set_stroke_width(ctx, 3);
   for (int age = HISTORY_LEN - 1; age >= 0; age--) {
     int hr = s_history[(s_head - 1 - age + 2 * HISTORY_LEN) % HISTORY_LEN];
     int minute = (s_cur_min - age + 2 * 60) % 60;
     int32_t ang = minute * TRIG_MAX_ANGLE / 60;
     if (hr <= 0) {
       graphics_context_set_stroke_color(ctx, GColorDukeBlue);
-      graphics_draw_line(ctx, prv_polar(c, ang, 98), prv_polar(c, ang, 101));
+      graphics_draw_line(ctx, prv_polar(c, ang, r_edge), prv_polar(c, ang, r_edge - 3));
     } else {
       int v = hr < lo ? lo : (hr > hi ? hi : hr);
-      int len = 3 + (v - lo) * 14 / (hi - lo);
+      int len = 4 + (v - lo) * (max_len - 4) / (hi - lo);
       graphics_context_set_stroke_color(ctx, age == 0 ? GColorWhite : prv_neon(prv_zone_index(hr)));
-      graphics_draw_line(ctx, prv_polar(c, ang, 98), prv_polar(c, ang, 98 + len));
+      graphics_draw_line(ctx, prv_polar(c, ang, r_edge), prv_polar(c, ang, r_edge - len));
     }
   }
 
-  // 4) the HR gauge around the edge: five zones over 270 degrees. Dim and thin where
-  //    the HR has not reached, bright and thick up to the current HR.
-  GRect gauge = grect_crop(b, 2);
-  const int cur = s_current_hr > 0 ? prv_hr_deg(s_current_hr) : 225;
-  const int edge[6] = { CHART_HR_MIN, ZONE2_MIN, ZONE3_MIN, ZONE4_MIN, ZONE5_MIN, CHART_HR_MAX };
-  for (int z = 0; z < 5; z++) {
-    int a0 = prv_hr_deg(edge[z]);
-    int a1 = prv_hr_deg(edge[z + 1]);
-    int seg_end = (z == 4) ? a1 : a1 - 2;  // 2-degree gap between zones
-    graphics_context_set_fill_color(ctx, prv_dim(z));
-    prv_fill_ring(ctx, gauge, 4, a0, seg_end);
-    if (cur > a0) {
-      graphics_context_set_fill_color(ctx, prv_neon(z));
-      prv_fill_ring(ctx, gauge, 9, a0, cur < seg_end ? cur : seg_end);
-    }
-  }
-  if (s_current_hr > 0) {
-    int32_t a = DEG_TO_TRIGANGLE(cur);
-    graphics_context_set_stroke_color(ctx, GColorWhite);
-    graphics_context_set_stroke_width(ctx, 3);
-    graphics_draw_line(ctx, prv_polar(c, a, 117), prv_polar(c, a, 129));
-    graphics_context_set_fill_color(ctx, GColorWhite);
-    graphics_fill_circle(ctx, prv_polar(c, a, 123), 4);
-  }
-
-  // 5) HUD corner brackets around the clock, and the tag at the top
+  // 4) HUD corner brackets around the clock, and the tag at the top
   graphics_context_set_stroke_color(ctx, GColorMagenta);
   graphics_context_set_stroke_width(ctx, 2);
   const int bx0 = c.x - 68, bx1 = c.x + 68, by0 = 80, by1 = 124, bl = 9;
@@ -631,8 +569,8 @@ static void prv_round_tick_effects(int sec) {
     f.origin.y += dy;
     layer_set_frame(text_layer_get_layer(s_time_shadow_layer), f);
   }
-  if (s_hr_label_layer && s_current_hr <= 0) {
-    layer_set_hidden(text_layer_get_layer(s_hr_label_layer), s_blink);
+  if (s_zones_label_layer && s_current_hr <= 0) {
+    layer_set_hidden(text_layer_get_layer(s_zones_label_layer), s_blink);
   }
 }
 #endif
@@ -722,7 +660,7 @@ static TextLayer *prv_make_text(Layer *parent, GRect frame, GFont font,
 // Round layout. Everything inside the 94-pixel-radius face is placed by hand so that
 // each text stays inside the circle (the rows near the top and bottom are narrower):
 //   38 tag   60-78 weather   76-126 clock   126-144 date   146-190 HR   190-218 unit, zone
-// The ring face (prv_ring_update_proc) draws the gauge, the 60 bars and the HUD.
+// The ring face (prv_ring_update_proc) draws the 60 bars and the HUD.
 static void prv_build_round(Layer *root, GRect bounds) {
   const int cx = bounds.size.w / 2;
 
@@ -768,10 +706,6 @@ static void prv_build_round(Layer *root, GRect bounds) {
   text_layer_set_text_color(s_hr_unit_layer, GColorCyan);
   s_zones_label_layer = prv_make_text(root, GRect(cx - 50, 203, 100, 16),
                                       s_font_label_14, GTextAlignmentCenter, "");
-
-  // status line in the gap at the bottom of the gauge
-  s_hr_label_layer = prv_make_text(root, GRect(cx - 55, 241, 110, 16),
-                                   s_font_label_12, GTextAlignmentCenter, "");
 }
 #endif
 
@@ -919,7 +853,7 @@ static void prv_window_unload(Window *window) {
   text_layer_destroy(s_time_layer);
   text_layer_destroy(s_ampm_layer);
   text_layer_destroy(s_date_layer);
-  text_layer_destroy(s_hr_label_layer);
+  if (s_hr_label_layer) text_layer_destroy(s_hr_label_layer);
   layer_destroy(s_heart_layer);
   text_layer_destroy(s_hr_value_layer);
   text_layer_destroy(s_hr_unit_layer);
