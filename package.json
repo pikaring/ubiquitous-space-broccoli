@@ -13,7 +13,8 @@
     "capabilities": ["location", "health", "configurable"],
     "targetPlatforms": [
       "diorite",
-      "emery"
+      "emery",
+      "gabbro"
     ],
     "watchapp": {
       "watchface": true

@@ -15,6 +15,13 @@
 //   middle : time, AM/PM, date
 //   below  : current heart rate (bpm)
 //   bottom : last 60 minutes of HR as 1-minute zone-colored bars + Z1-Z5 legend
+//
+// Round displays (Pebble Round 2 = gabbro, 260x260) get a cyberpunk layout in which
+// the heart rate IS the circumference:
+//   outer ring  : current HR as a 270-degree gauge, split into the five zones
+//   middle ring : the last 60 minutes of HR as 60 radial bars, one per minute,
+//                 placed at the matching minute of the clock face
+//   inside      : weather, clock (with a magenta "glitch" shadow), date, HR number
 // ---------------------------------------------------------------------------
 
 #define HISTORY_LEN 60
@@ -74,6 +81,7 @@ static TextLayer *s_hr_unit_layer;
 static TextLayer *s_zones_label_layer;
 static Layer *s_chart_layer;
 static Layer *s_legend_layer;
+static TextLayer *s_time_shadow_layer;  // round: magenta copy behind the clock
 
 static char s_time_buf[8];
 static char s_ampm_buf[4];
@@ -98,6 +106,7 @@ static GFont s_font_label_18;
 static GFont s_font_label_24;
 static GFont s_font_label_sm; // small-label font in use (14 emery / 12 diorite)
 static bool s_blink = false;
+static int s_cur_min = 0;     // minute of the hour; places the newest bar on the 60-minute ring
 
 // Circular buffer of 1-minute HR samples; s_head is the next write slot,
 // so oldest sample is s_history[s_head] and newest is s_history[s_head-1].
@@ -105,10 +114,13 @@ static uint8_t s_history[HISTORY_LEN];
 static int s_head = 0;
 
 // Section boundaries computed from the display size in prv_window_load
+#if !defined(PBL_ROUND)
 static int s_sep_y[3];
+#endif
 
 // --- HR helpers -------------------------------------------------------------
 
+#if !defined(PBL_ROUND)
 static GColor prv_zone_color(int hr) {
 #if defined(PBL_COLOR)
   if (hr >= ZONE5_MIN) return GColorRed;
@@ -121,6 +133,74 @@ static GColor prv_zone_color(int hr) {
   return GColorWhite;
 #endif
 }
+#endif
+
+#if defined(PBL_ROUND)
+static int prv_zone_index(int hr) {
+  if (hr >= ZONE5_MIN) return 4;
+  if (hr >= ZONE4_MIN) return 3;
+  if (hr >= ZONE3_MIN) return 2;
+  if (hr >= ZONE2_MIN) return 1;
+  return 0;
+}
+#endif
+
+#if defined(PBL_ROUND)
+// Cyberpunk palette. Bright neon for what is active, dim tints for the rest.
+static GColor prv_neon(int zone) {
+  switch (zone) {
+    case 0:  return GColorVividViolet;
+    case 1:  return GColorCyan;
+    case 2:  return GColorBrightGreen;
+    case 3:  return GColorYellow;
+    default: return GColorFashionMagenta;
+  }
+}
+
+static GColor prv_dim(int zone) {
+  switch (zone) {
+    case 0:  return GColorImperialPurple;
+    case 1:  return GColorCobaltBlue;
+    case 2:  return GColorDarkGreen;
+    case 3:  return GColorArmyGreen;
+    default: return GColorBulgarianRose;
+  }
+}
+#endif
+
+// Redraw what shows the HR history and zones: the chart and legend on rectangular
+// displays, the whole ring face on round ones.
+static void prv_refresh_graphs(void) {
+#if defined(PBL_ROUND)
+  if (s_bg_layer) layer_mark_dirty(s_bg_layer);
+#else
+  if (s_chart_layer) layer_mark_dirty(s_chart_layer);
+  if (s_legend_layer) layer_mark_dirty(s_legend_layer);
+#endif
+}
+
+#if defined(PBL_ROUND)
+static void prv_round_update_hr_widgets(void) {
+  static char zone_buf[16];
+  if (s_current_hr > 0) {
+    int z = prv_zone_index(s_current_hr);
+    snprintf(zone_buf, sizeof(zone_buf), "ZONE %d", z + 1);
+    text_layer_set_text_color(s_hr_value_layer, prv_neon(z));
+    text_layer_set_text_color(s_zones_label_layer, prv_neon(z));
+  } else {
+    snprintf(zone_buf, sizeof(zone_buf), "ZONE --");
+    text_layer_set_text_color(s_hr_value_layer, GColorFashionMagenta);
+    text_layer_set_text_color(s_zones_label_layer, GColorFashionMagenta);
+  }
+  text_layer_set_text(s_zones_label_layer, zone_buf);
+
+  // status line in the gap at the bottom of the gauge
+  layer_set_hidden(text_layer_get_layer(s_hr_label_layer), false);
+  text_layer_set_text_color(s_hr_label_layer,
+                            s_current_hr > 0 ? GColorBrightGreen : GColorFashionMagenta);
+  text_layer_set_text(s_hr_label_layer, s_current_hr > 0 ? "BIO-LINK OK" : "NO SIGNAL");
+}
+#endif
 
 static bool prv_hr_accessible(void) {
 #if defined(PBL_HEALTH)
@@ -150,6 +230,10 @@ static void prv_update_hr_text(void) {
     snprintf(s_hr_buf, sizeof(s_hr_buf), "--");
   }
   text_layer_set_text(s_hr_value_layer, s_hr_buf);
+#if defined(PBL_ROUND)
+  prv_round_update_hr_widgets();
+#endif
+  prv_refresh_graphs();
 }
 
 static void prv_record_sample(void) {
@@ -158,7 +242,7 @@ static void prv_record_sample(void) {
   if (hr > 255) hr = 255;
   s_history[s_head] = (uint8_t)hr;
   s_head = (s_head + 1) % HISTORY_LEN;
-  layer_mark_dirty(s_chart_layer);
+  prv_refresh_graphs();
 }
 
 static void prv_save_history(void) {
@@ -208,6 +292,7 @@ static void prv_save_settings(void) {
 static void prv_update_time(void) {
   time_t now = time(NULL);
   struct tm *t = localtime(&now);
+  s_cur_min = t->tm_min;
 
   bool h24 = (s_time_format == TIME_FORMAT_24H) ||
              (s_time_format == TIME_FORMAT_SYSTEM && clock_is_24h_style());
@@ -220,6 +305,7 @@ static void prv_update_time(void) {
     strftime(s_ampm_buf, sizeof(s_ampm_buf), "%p", t);
   }
   text_layer_set_text(s_time_layer, s_time_buf);
+  if (s_time_shadow_layer) text_layer_set_text(s_time_shadow_layer, s_time_buf);
   text_layer_set_text(s_ampm_layer, s_ampm_buf);
 
   strftime(s_date_buf, sizeof(s_date_buf), "%a %d", t);
@@ -231,6 +317,7 @@ static void prv_update_time(void) {
 
 // --- drawing ----------------------------------------------------------------
 
+#if !defined(PBL_ROUND)
 static void prv_bg_update_proc(Layer *layer, GContext *ctx) {
   GRect b = layer_get_bounds(layer);
   graphics_context_set_stroke_color(ctx, GColorWhite);
@@ -238,6 +325,7 @@ static void prv_bg_update_proc(Layer *layer, GContext *ctx) {
     graphics_draw_line(ctx, GPoint(0, s_sep_y[i]), GPoint(b.size.w, s_sep_y[i]));
   }
 }
+#endif
 
 static void prv_weather_icon_update_proc(Layer *layer, GContext *ctx) {
   GRect b = layer_get_bounds(layer);
@@ -295,7 +383,11 @@ static void prv_weather_icon_update_proc(Layer *layer, GContext *ctx) {
 static void prv_heart_update_proc(Layer *layer, GContext *ctx) {
   GRect b = layer_get_bounds(layer);
   GPoint c = GPoint(b.size.w / 2, b.size.h / 2 - 1);
+#if defined(PBL_ROUND)
+  GColor red = GColorFashionMagenta;
+#else
   GColor red = PBL_IF_COLOR_ELSE(GColorRed, GColorWhite);
+#endif
 
   // Heart: two circles + filled triangle
   graphics_context_set_fill_color(ctx, red);
@@ -339,6 +431,7 @@ static void prv_heart_update_proc(Layer *layer, GContext *ctx) {
   }
 }
 
+#if !defined(PBL_ROUND)
 static void prv_chart_update_proc(Layer *layer, GContext *ctx) {
   GRect b = layer_get_bounds(layer);
   GFont small = s_font_label_sm;
@@ -371,7 +464,9 @@ static void prv_chart_update_proc(Layer *layer, GContext *ctx) {
   graphics_draw_text(ctx, "Now", small, line,
                      GTextOverflowModeTrailingEllipsis, GTextAlignmentRight, NULL);
 }
+#endif
 
+#if !defined(PBL_ROUND)
 static void prv_legend_update_proc(Layer *layer, GContext *ctx) {
   GRect b = layer_get_bounds(layer);
   static const char *names[5] = {"Z1", "Z2", "Z3", "Z4", "Z5"};
@@ -391,6 +486,156 @@ static void prv_legend_update_proc(Layer *layer, GContext *ctx) {
                        GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
   }
 }
+#endif
+
+#if defined(PBL_ROUND)
+// --- round layout ---------------------------------------------------------------
+
+static int prv_isqrt(int n) {
+  int x = 0;
+  while ((x + 1) * (x + 1) <= n) x++;
+  return x;
+}
+
+// Point at `angle` (clockwise from 12 o'clock) and distance r from c
+static GPoint prv_polar(GPoint c, int32_t angle, int r) {
+  return GPoint(c.x + sin_lookup(angle) * r / TRIG_MAX_RATIO,
+                c.y - cos_lookup(angle) * r / TRIG_MAX_RATIO);
+}
+
+// Fill an arc of a ring. Degrees run clockwise from 12 o'clock and may go past 360:
+// the gauge starts at 225 (lower left) and ends at 495, which is 135 (lower right).
+static void prv_fill_ring(GContext *ctx, GRect rect, int thickness, int a0, int a1) {
+  if (a1 <= a0) return;
+  if (a1 > 360) {
+    if (a0 < 360) {
+      graphics_fill_radial(ctx, rect, GOvalScaleModeFitCircle, thickness,
+                           DEG_TO_TRIGANGLE(a0), DEG_TO_TRIGANGLE(360));
+    }
+    graphics_fill_radial(ctx, rect, GOvalScaleModeFitCircle, thickness,
+                         DEG_TO_TRIGANGLE(a0 > 360 ? a0 - 360 : 0), DEG_TO_TRIGANGLE(a1 - 360));
+  } else {
+    graphics_fill_radial(ctx, rect, GOvalScaleModeFitCircle, thickness,
+                         DEG_TO_TRIGANGLE(a0), DEG_TO_TRIGANGLE(a1));
+  }
+}
+
+// HR -> position on the gauge (225..495 degrees)
+static int prv_hr_deg(int hr) {
+  const int lo = CHART_HR_MIN, hi = CHART_HR_MAX;
+  if (hr < lo) hr = lo;
+  if (hr > hi) hr = hi;
+  return 225 + 270 * (hr - lo) / (hi - lo);
+}
+
+// The whole ring face: scan lines, HUD frame, 60-minute bars, HR gauge, tags
+static void prv_ring_update_proc(Layer *layer, GContext *ctx) {
+  GRect b = layer_get_bounds(layer);
+  const GPoint c = GPoint(b.size.w / 2, b.size.h / 2);
+  const int radius = b.size.w / 2;
+
+  // 1) scan lines, only inside the face
+  graphics_context_set_stroke_color(ctx, GColorOxfordBlue);
+  graphics_context_set_stroke_width(ctx, 1);
+  for (int y = c.y - 84; y <= c.y + 84; y += 6) {
+    int dy = y > c.y ? y - c.y : c.y - y;
+    int hw = prv_isqrt(90 * 90 - dy * dy);
+    graphics_draw_line(ctx, GPoint(c.x - hw, y), GPoint(c.x + hw, y));
+  }
+
+  // 2) HUD frame: a thin ring with four magenta corner arcs
+  graphics_context_set_stroke_color(ctx, GColorCobaltBlue);
+  graphics_draw_circle(ctx, c, 93);
+  graphics_context_set_stroke_color(ctx, GColorMagenta);
+  graphics_context_set_stroke_width(ctx, 2);
+  GRect frame = grect_crop(b, radius - 94);
+  for (int k = 0; k < 4; k++) {
+    int a = 45 + 90 * k;
+    graphics_draw_arc(ctx, frame, GOvalScaleModeFitCircle,
+                      DEG_TO_TRIGANGLE(a - 12), DEG_TO_TRIGANGLE(a + 12));
+  }
+
+  // 3) the last 60 minutes: one radial bar per minute, at that minute of the clock face.
+  //    The newest bar (age 0) is the current minute, drawn in white.
+  const int lo = CHART_HR_MIN, hi = CHART_HR_MAX;
+  graphics_context_set_stroke_width(ctx, 2);
+  for (int age = HISTORY_LEN - 1; age >= 0; age--) {
+    int hr = s_history[(s_head - 1 - age + 2 * HISTORY_LEN) % HISTORY_LEN];
+    int minute = (s_cur_min - age + 2 * 60) % 60;
+    int32_t ang = minute * TRIG_MAX_ANGLE / 60;
+    if (hr <= 0) {
+      graphics_context_set_stroke_color(ctx, GColorDukeBlue);
+      graphics_draw_line(ctx, prv_polar(c, ang, 98), prv_polar(c, ang, 101));
+    } else {
+      int v = hr < lo ? lo : (hr > hi ? hi : hr);
+      int len = 3 + (v - lo) * 14 / (hi - lo);
+      graphics_context_set_stroke_color(ctx, age == 0 ? GColorWhite : prv_neon(prv_zone_index(hr)));
+      graphics_draw_line(ctx, prv_polar(c, ang, 98), prv_polar(c, ang, 98 + len));
+    }
+  }
+
+  // 4) the HR gauge around the edge: five zones over 270 degrees. Dim and thin where
+  //    the HR has not reached, bright and thick up to the current HR.
+  GRect gauge = grect_crop(b, 2);
+  const int cur = s_current_hr > 0 ? prv_hr_deg(s_current_hr) : 225;
+  const int edge[6] = { CHART_HR_MIN, ZONE2_MIN, ZONE3_MIN, ZONE4_MIN, ZONE5_MIN, CHART_HR_MAX };
+  for (int z = 0; z < 5; z++) {
+    int a0 = prv_hr_deg(edge[z]);
+    int a1 = prv_hr_deg(edge[z + 1]);
+    int seg_end = (z == 4) ? a1 : a1 - 2;  // 2-degree gap between zones
+    graphics_context_set_fill_color(ctx, prv_dim(z));
+    prv_fill_ring(ctx, gauge, 4, a0, seg_end);
+    if (cur > a0) {
+      graphics_context_set_fill_color(ctx, prv_neon(z));
+      prv_fill_ring(ctx, gauge, 9, a0, cur < seg_end ? cur : seg_end);
+    }
+  }
+  if (s_current_hr > 0) {
+    int32_t a = DEG_TO_TRIGANGLE(cur);
+    graphics_context_set_stroke_color(ctx, GColorWhite);
+    graphics_context_set_stroke_width(ctx, 3);
+    graphics_draw_line(ctx, prv_polar(c, a, 117), prv_polar(c, a, 129));
+    graphics_context_set_fill_color(ctx, GColorWhite);
+    graphics_fill_circle(ctx, prv_polar(c, a, 123), 4);
+  }
+
+  // 5) HUD corner brackets around the clock, and the tag at the top
+  graphics_context_set_stroke_color(ctx, GColorMagenta);
+  graphics_context_set_stroke_width(ctx, 2);
+  const int bx0 = c.x - 68, bx1 = c.x + 68, by0 = 80, by1 = 124, bl = 9;
+  graphics_draw_line(ctx, GPoint(bx0, by0), GPoint(bx0 + bl, by0));
+  graphics_draw_line(ctx, GPoint(bx0, by0), GPoint(bx0, by0 + bl));
+  graphics_draw_line(ctx, GPoint(bx1, by0), GPoint(bx1 - bl, by0));
+  graphics_draw_line(ctx, GPoint(bx1, by0), GPoint(bx1, by0 + bl));
+  graphics_draw_line(ctx, GPoint(bx0, by1), GPoint(bx0 + bl, by1));
+  graphics_draw_line(ctx, GPoint(bx0, by1), GPoint(bx0, by1 - bl));
+  graphics_draw_line(ctx, GPoint(bx1, by1), GPoint(bx1 - bl, by1));
+  graphics_draw_line(ctx, GPoint(bx1, by1), GPoint(bx1, by1 - bl));
+
+  graphics_context_set_text_color(ctx, GColorCyan);
+  graphics_draw_text(ctx, "CYCLE//HR", s_font_label_12, GRect(c.x - 50, 38, 100, 14),
+                     GTextOverflowModeFill, GTextAlignmentCenter, NULL);
+}
+
+// Once a second: a short glitch in the clock's shadow, and the "NO SIGNAL" blink
+static GRect s_shadow_base;
+
+static void prv_round_tick_effects(int sec) {
+  if (s_time_shadow_layer) {
+    int dx = -2, dy = 1;
+    int phase = sec % 10;
+    if (phase == 0) { dx = 5; dy = -1; }
+    else if (phase == 1) { dx = -4; dy = 2; }
+    GRect f = s_shadow_base;
+    f.origin.x += dx;
+    f.origin.y += dy;
+    layer_set_frame(text_layer_get_layer(s_time_shadow_layer), f);
+  }
+  if (s_hr_label_layer && s_current_hr <= 0) {
+    layer_set_hidden(text_layer_get_layer(s_hr_label_layer), s_blink);
+  }
+}
+#endif
 
 // --- events -------------------------------------------------------------------
 
@@ -398,6 +643,9 @@ static void prv_tick_handler(struct tm *tick_time, TimeUnits units_changed) {
   if (units_changed & SECOND_UNIT) {
     s_blink = !s_blink;
     if (s_heart_layer) layer_mark_dirty(s_heart_layer);
+#if defined(PBL_ROUND)
+    prv_round_tick_effects(tick_time->tm_sec);
+#endif
   }
   if (units_changed & MINUTE_UNIT) {
     prv_update_time();
@@ -438,8 +686,7 @@ static void prv_inbox_received(DictionaryIterator *iter, void *context) {
     prv_save_settings();
     prv_update_time();
     prv_update_hr_text();
-    layer_mark_dirty(s_chart_layer);
-    layer_mark_dirty(s_legend_layer);
+    prv_refresh_graphs();
   }
 
   if (temp) {
@@ -471,6 +718,63 @@ static TextLayer *prv_make_text(Layer *parent, GRect frame, GFont font,
   return tl;
 }
 
+#if defined(PBL_ROUND)
+// Round layout. Everything inside the 94-pixel-radius face is placed by hand so that
+// each text stays inside the circle (the rows near the top and bottom are narrower):
+//   38 tag   60-78 weather   76-126 clock   126-144 date   146-190 HR   190-218 unit, zone
+// The ring face (prv_ring_update_proc) draws the gauge, the 60 bars and the HUD.
+static void prv_build_round(Layer *root, GRect bounds) {
+  const int cx = bounds.size.w / 2;
+
+  s_bg_layer = layer_create(bounds);
+  layer_set_update_proc(s_bg_layer, prv_ring_update_proc);
+  layer_add_child(root, s_bg_layer);
+
+  // weather row
+  s_weather_icon_layer = layer_create(GRect(cx - 58, 60, 18, 18));
+  layer_set_update_proc(s_weather_icon_layer, prv_weather_icon_update_proc);
+  layer_add_child(root, s_weather_icon_layer);
+  s_temp_layer = prv_make_text(root, GRect(cx - 36, 58, 40, 20),
+                               s_font_label_14, GTextAlignmentLeft, "--°C");
+  s_cond_layer = prv_make_text(root, GRect(cx + 4, 58, 62, 20),
+                               s_font_label_14, GTextAlignmentRight, "");
+  text_layer_set_text_color(s_temp_layer, GColorCyan);
+  text_layer_set_text_color(s_cond_layer, GColorCyan);
+
+  // clock: a magenta shadow behind the cyan digits
+  s_shadow_base = GRect(20, 76, bounds.size.w - 40, 50);
+  s_time_shadow_layer = prv_make_text(root, s_shadow_base, s_font_time,
+                                      GTextAlignmentCenter, "--:--");
+  text_layer_set_text_color(s_time_shadow_layer, GColorMagenta);
+  prv_round_tick_effects(2);  // puts the shadow at its resting offset
+  s_time_layer = prv_make_text(root, s_shadow_base, s_font_time, GTextAlignmentCenter, "--:--");
+  text_layer_set_text_color(s_time_layer, GColorCyan);
+
+  // date and AM/PM
+  s_date_layer = prv_make_text(root, GRect(cx - 62, 126, 124, 20),
+                               s_font_label_18, GTextAlignmentCenter, "");
+  s_ampm_layer = prv_make_text(root, GRect(cx + 38, 128, 36, 18),
+                               s_font_label_14, GTextAlignmentLeft, "");
+  text_layer_set_text_color(s_ampm_layer, GColorYellow);
+
+  // heart rate: heart icon, number (coloured by zone), unit and zone name
+  s_heart_layer = layer_create(GRect(cx - 74, 154, 30, 30));
+  layer_set_update_proc(s_heart_layer, prv_heart_update_proc);
+  layer_add_child(root, s_heart_layer);
+  s_hr_value_layer = prv_make_text(root, GRect(cx - 44, 146, 88, 44),
+                                   s_font_hr, GTextAlignmentCenter, "--");
+  s_hr_unit_layer = prv_make_text(root, GRect(cx - 30, 188, 60, 16),
+                                  s_font_label_14, GTextAlignmentCenter, "BPM");
+  text_layer_set_text_color(s_hr_unit_layer, GColorCyan);
+  s_zones_label_layer = prv_make_text(root, GRect(cx - 50, 203, 100, 16),
+                                      s_font_label_14, GTextAlignmentCenter, "");
+
+  // status line in the gap at the bottom of the gauge
+  s_hr_label_layer = prv_make_text(root, GRect(cx - 55, 241, 110, 16),
+                                   s_font_label_12, GTextAlignmentCenter, "");
+}
+#endif
+
 static void prv_window_load(Window *window) {
   Layer *root = window_get_root_layer(window);
   GRect bounds = layer_get_bounds(root);
@@ -478,6 +782,7 @@ static void prv_window_load(Window *window) {
   const int h = bounds.size.h;
   const bool big = h >= 200;  // emery (200x228) vs diorite (144x168)
 
+#if !defined(PBL_ROUND)
   // Section heights — give the HR row more room so the number can be larger
   // emery: weather=29 time=61 hr=57 label=14 chart=53 legend=14  total=228
   // diorite: weather=21 time=45 hr=42 label=14 chart=32 legend=14  total=168
@@ -489,6 +794,7 @@ static void prv_window_load(Window *window) {
   const int chart_h   = h - weather_h - time_h - hr_h - label_h - legend_h;
 
   const int right_w   = w * 30 / 100;   // column for AM/PM + date
+#endif
 
   // Load Orbitron custom fonts. Use larger sizes on emery, smaller on the
   // narrower diorite, so "HH:MM" and a 3-digit HR both fit their layers.
@@ -506,6 +812,7 @@ static void prv_window_load(Window *window) {
   s_font_label_18 = fonts_load_custom_font(resource_get_handle(RESOURCE_ID_FONT_SAIRA_18));
   s_font_label_24 = fonts_load_custom_font(resource_get_handle(RESOURCE_ID_FONT_SAIRA_24));
   s_font_label_sm = big ? s_font_label_14 : s_font_label_12;  // 14 emery / 12 diorite
+#if !defined(PBL_ROUND)
   GFont label_sm  = s_font_label_sm;
   GFont label_mid = big ? s_font_label_18 : s_font_label_12;  // 18 emery / 12 diorite
   const int label_mid_h = big ? 20 : 14;
@@ -587,6 +894,11 @@ static void prv_window_load(Window *window) {
   layer_set_update_proc(s_legend_layer, prv_legend_update_proc);
   layer_add_child(root, s_legend_layer);
 
+#else
+  (void)w;
+  prv_build_round(root, bounds);
+#endif
+
   prv_update_time();
   s_current_hr = prv_read_current_hr();
   prv_update_hr_text();
@@ -603,6 +915,7 @@ static void prv_window_unload(Window *window) {
   layer_destroy(s_weather_icon_layer);
   text_layer_destroy(s_temp_layer);
   text_layer_destroy(s_cond_layer);
+  if (s_time_shadow_layer) text_layer_destroy(s_time_shadow_layer);
   text_layer_destroy(s_time_layer);
   text_layer_destroy(s_ampm_layer);
   text_layer_destroy(s_date_layer);
@@ -611,8 +924,8 @@ static void prv_window_unload(Window *window) {
   text_layer_destroy(s_hr_value_layer);
   text_layer_destroy(s_hr_unit_layer);
   text_layer_destroy(s_zones_label_layer);
-  layer_destroy(s_chart_layer);
-  layer_destroy(s_legend_layer);
+  if (s_chart_layer) layer_destroy(s_chart_layer);
+  if (s_legend_layer) layer_destroy(s_legend_layer);
 }
 
 static void prv_init(void) {
